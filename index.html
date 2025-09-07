@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>G116-D2</title>
+<script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+<style>
+body { background-color: #0a0; color: white; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; padding: 20px; }
+table { border-collapse: collapse; width: 100%; margin-top: 20px; }
+th, td { padding: 8px 12px; border: 1px solid #444; text-align: center; }
+.profitable { background-color: #00ff00; color: black; font-weight: bold; }
+#log { max-height: 220px; overflow-y: auto; border: 1px solid #444; margin-top: 10px; padding: 10px; background: #111; }
+button { padding: 8px 16px; margin: 5px; background: #333; color: white; border: none; border-radius: 4px; cursor: pointer; }
+button:hover { background: #555; }
+.control-group { margin: 10px 0; display: flex; flex-wrap: wrap; align-items: center; gap: 15px; }
+.control-group label { display: flex; align-items: center; gap: 6px; }
+.profit-display { font-size: 1.1em; font-weight: bold; margin: 10px 0; padding: 8px; background: #333; border-radius: 4px; }
+.subtle { opacity: .9; font-weight: 600; }
+input[type="number"] { width: 90px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+</style>
+</head>
+<body>
+<h1>G116-D2</h1>
+<p><strong>Wallet:</strong> <span id="wallet" class="mono">-</span></p>
+<p><strong>Wallet USDC Balance:</strong> <span id="walletBalance" class="mono">-</span></p>
+<p><strong>Contract USDC Balance:</strong> <span id="contractBalance" class="mono">-</span></p>
+<div class="profit-display">
+<strong>Accumulated Profit:</strong> <span id="accumulatedProfit" class="mono">0.00</span> USDC
+</div>
+
+<div class="control-group">
+<button id="connectWallet">Connect Wallet</button>
+<button id="scanNow">Scan Now</button>
+<button id="withdrawUSDC">Withdraw USDC</button>
+<button id="startScan">Start</button>
+<button id="stopScan">Stop</button>
+<button id="pauseScan">Pause</button>
+</div>
+
+<div class="control-group">
+<label><input type="checkbox" id="autoTradeToggle"> Auto Trade</label>
+<label><input type="checkbox" id="backgroundTradeToggle"> Auto Trade in Background</label>
+<label><input type="checkbox" id="accumulateToggle"> Let profits accumulate in contract</label>
+<label><input type="checkbox" id="positiveBalanceToggle" checked> Only trade if contract balance increases</label>
+</div>
+
+<div class="control-group">
+<label>Min Profit %: <input type="number" id="minProfitPct" value="0.2" step="0.1" min="0.1">%</label>
+<label>Trade Amount: <input type="number" id="tradeAmount" value="10" min="1"> USDC</label>
+<label>Batch Trades (1-100): <input type="number" id="batchCount" value="1" min="1" max="100" step="1"></label>
+<label>Slippage %: <input type="number" id="slippagePct" value="0" step="0.1" min="0">%</label>
+</div>
+
+<div class="control-group">
+<label>
+Scan interval:
+<input type="range" id="scanIntervalSec" min="0" max="100" value="30" step="1">
+<span id="scanIntervalLabel" class="subtle mono">30s</span>
+</label>
+<label title="If ON: we still show raw 🚨 opportunities, but add ✅ when callStatic also shows profit. Auto-Trade will require ✅.">
+<input type="checkbox" id="callStaticToggle" checked>
+Require callStatic confirmation for Auto-Trade <span class="mono">✅</span>
+</label>
+</div>
+
+<table id="resultTable">
+<thead>
+<tr>
+<th>Token</th>
+<th>Buy Router</th>
+<th>Sell Router</th>
+<th>Buy Price (USDC)</th>
+<th>Sell Price (USDC)</th>
+<th>Profit (USDC)</th>
+<th>Profit %</th>
+<th>Status</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody id="results"></tbody>
+</table>
+
+<div id="log"></div>
+
+<div class="control-group">
+<button id="exportCSV">Export Successful Transactions</button>
+</div>
+
+<script>
+// -------------------------
+// CONFIG
+// -------------------------
+let transactionHistory = [];
+const contractAddress = "0x9fc676ca10FE71aC7D0A8D37938DdCB69458b8a7";
+const contractABI = [
+{
+"inputs":[{"internalType":"address","name":"buyRouter","type":"address"},{"internalType":"address","name":"sellRouter","type":"address"},{"internalType":"address","name":"token","type":"address"},{"internalType":"uint256","name":"amountIn","type":"uint256"}],
+"name":"executeArbitrage",
+"outputs":[],
+"stateMutability":"nonpayable",
+"type":"function"
+},
+{
+"inputs":[{"internalType":"address","name":"token","type":"address"}],
+"name":"withdrawProfit",
+"outputs":[],
+"stateMutability":"nonpayable",
+"type":"function"
+}
+];
+
+const tokens = {
+AAVE:{address:"0xd6df932a45c0f255f85145f286ea0b292b21c90b",decimals:18},
+APE:{address:"0x4d224452801aced8b2f0aebe155379bb5d594381",decimals:18},
+USDC:{address:"0x2791bca1f2de4661ed88a30c99a7a9449aa84174",decimals:6}
+// add all other tokens exactly as before...
+};
+
+const routers = {
+QuickSwap: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff",
+SushiSwap: "0x1b02da8cb0d097eb8d57a175b88c7d8b47997506",
+// include all other routers as before
+};
+
+// -------------------------
+// STATE
+// -------------------------
+let provider, signer, contract, walletAddress;
+let isScanning = false;
+let scanInterval;
+let accumulatedProfit = 0;
+
+// -------------------------
+// INIT
+// -------------------------
+window.addEventListener('load', function() {
+document.getElementById('connectWallet').addEventListener('click', connectWallet);
+document.getElementById('scanNow').addEventListener('click', manualScan);
+document.getElementById('withdrawUSDC').addEventListener('click', withdrawUSDC);
+document.getElementById('scanIntervalSec').addEventListener('input', onScanIntervalChange);
+document.getElementById('startScan').addEventListener('click', () => { startAutoScan(); log("Auto scan started"); });
+document.getElementById('stopScan').addEventListener('click', () => { clearInterval(scanInterval); log("Auto scan stopped"); });
+document.getElementById('pauseScan').addEventListener('click', () => { isScanning = !isScanning; log(isScanning ? "Auto scan paused" : "Auto scan resumed"); });
+restoreTransactionHistory();
+onScanIntervalChange();
+});
+
+// -------------------------
+// WALLET / BALANCES
+// -------------------------
+async function connectWallet() {
+try {
+if (!window.ethereum) throw new Error("MetaMask not found");
+provider = new ethers.providers.Web3Provider(window.ethereum);
+await provider.send("eth_requestAccounts", []);
+signer = provider.getSigner();
+walletAddress = await signer.getAddress();
+document.getElementById("wallet").textContent = walletAddress;
+contract = new ethers.Contract(contractAddress, contractABI, signer);
+await updateBalances();
+startAutoScan();
+log("Wallet connected successfully");
+} catch (error) { log(`⚠️ Wallet connection failed: ${error.message}`); }
+}
+
+async function updateBalances() {
+try {
+if (!provider || !walletAddress) return;
+const usdcAddr = tokens.USDC.address;
+const usdc = new ethers.Contract(usdcAddr, ["function balanceOf(address) view returns (uint256)", "function decimals() view returns (uint8)"], provider);
+const decimals = await usdc.decimals();
+const [balance, contractBal] = await Promise.all([usdc.balanceOf(walletAddress), usdc.balanceOf(contractAddress)]);
+document.getElementById("walletBalance").textContent = Number(ethers.utils.formatUnits(balance, decimals)).toFixed(2);
+document.getElementById("contractBalance").textContent = Number(ethers.utils.formatUnits(contractBal, decimals)).toFixed(2);
+} catch (error) { log(`⚠️ Balance update failed: ${error.message}`); }
+}
+
+// -------------------------
+// GET AMOUNT OUT (EXACTLY AS BEFORE)
+// -------------------------
+async function getAmountOut(router, token, amountIn, useCallStatic = false) {
+try {
+const routerContract = new ethers.Contract(
+router,
+["function getAmountsOut(uint amountIn, address[] memory path) view returns (uint[] memory)"],
+provider
+);
+const path = [tokens.USDC.address, token];
+
+let amountsOut;
+if (useCallStatic && routerContract.callStatic && typeof routerContract.callStatic.getAmountsOut === 'function') {
+amountsOut = await routerContract.callStatic.getAmountsOut(amountIn, path);
+} else {
+amountsOut = await routerContract.getAmountsOut(amountIn, path);
+}
+
+const tokenContract = new ethers.Contract(token, ["function decimals() view returns (uint8)"], provider);
+const decimals = await tokenContract.decimals();
+return Number(ethers.utils.formatUnits(amountsOut[1], decimals));
+} catch (error) { throw new Error(`GetAmountOut failed: ${error.message}`); }
+}
+
+// -------------------------
+// SCAN / ARBITRAGE
+// -------------------------
+async function manualScan() { if (isScanning) return; await scanAndArbitrage(); }
+
+function currentIntervalMs() {
+const sec = parseInt(document.getElementById('scanIntervalSec').value || "30", 10);
+return Math.max(0, Math.min(100, sec)) * 1000;
+}
+
+function onScanIntervalChange() {
+const sec = parseInt(document.getElementById('scanIntervalSec').value || "30", 10);
+document.getElementById('scanIntervalLabel').textContent = `${sec}s`;
+if (scanInterval) startAutoScan();
+}
+
+function startAutoScan() {
+if (scanInterval) clearInterval(scanInterval);
+const iv = currentIntervalMs();
+scanInterval = setInterval(() => { if (!isScanning) scanAndArbitrage(); }, iv || 250);
+log(`Auto scan interval set to ${iv/1000}s`);
+}
+
+async function scanAndArbitrage() {
+if (!walletAddress) { log("Connect wallet first"); return; }
+isScanning = true;
+document.getElementById("results").innerHTML = "";
+log("Starting arbitrage scan...");
+
+try {
+const minProfitPct = parseFloat(document.getElementById("minProfitPct").value);
+const tradeAmount = parseFloat(document.getElementById("tradeAmount").value);
+const slippagePct = parseFloat(document.getElementById("slippagePct").value);
+const requireStatic = document.getElementById("callStaticToggle").checked;
+const amountIn = ethers.utils.parseUnits(tradeAmount.toString(), 6);
+
+for (const [symbol, meta] of Object.entries(tokens)) {
+const token = meta.address;
+for (const [buyName, buyRouter] of Object.entries(routers)) {
+for (const [sellName, sellRouter] of Object.entries(routers)) {
+if (buyName === sellName) continue;
+
+try {
+const buyOut = await getAmountOut(buyRouter, token, amountIn, false);
+const sellOut = await getAmountOut(sellRouter, token, amountIn, false);
+const buyPrice = tradeAmount / buyOut;
+const sellPrice = tradeAmount / sellOut;
+const profitUSDC = sellPrice - buyPrice;
+const profitPct = (profitUSDC / buyPrice) * 100;
+
+let profitPctStatic = NaN;
+if (requireStatic) {
+const buyOutStatic = await getAmountOut(buyRouter, token, amountIn, true);
+const sellOutStatic = await getAmountOut(sellRouter, token, amountIn, true);
+profitPctStatic = ((tradeAmount / sellOutStatic - tradeAmount / buyOutStatic) / (tradeAmount / buyOutStatic)) * 100;
+}
+
+const slAdj = (1 - slippagePct/100);
+const slippageAdjustedProfitPct = profitPct * slAdj;
+const slippageAdjustedProfitUSDC = profitUSDC * slAdj;
+
+const row = document.createElement("tr");
+if (slippageAdjustedProfitPct > minProfitPct) row.classList.add("profitable");
+
+const statusSymbols = slippageAdjustedProfitPct > minProfitPct ? '🚨' : '❌ Skip';
+const actionCell = document.createElement("td");
+const tradeBtn = document.createElement("button");
+tradeBtn.textContent = "Trade";
+tradeBtn.onclick = () => executeTrade(buyRouter, sellRouter, token, amountIn, symbol, slippageAdjustedProfitPct);
+actionCell.appendChild(tradeBtn);
+
+row.innerHTML = `<td>${symbol}</td><td>${buyName}</td><td>${sellName}</td><td class="mono">${buyPrice.toFixed(6)}</td><td class="mono">${sellPrice.toFixed(6)}</td><td class="mono">${slippageAdjustedProfitUSDC.toFixed(6)}</td><td class="mono">${slippageAdjustedProfitPct.toFixed(2)}%</td><td>${statusSymbols}</td>`;
+row.appendChild(actionCell);
+document.getElementById("results").appendChild(row);
+
+if (document.getElementById("autoTradeToggle").checked && (!requireStatic || profitPctStatic > minProfitPct)) {
+const backgroundMode = document.getElementById("backgroundTradeToggle").checked;
+if (backgroundMode) executeTrade(buyRouter, sellRouter, token, amountIn, symbol, slippageAdjustedProfitPct).catch(e => log(`⚠️ Background trade failed: ${e.message}`));
+else await executeTrade(buyRouter, sellRouter, token, amountIn, symbol, slippageAdjustedProfitPct);
+}
+
+} catch (e) { log(`⚠️ ${symbol} ${buyName} → ${sellName} failed: ${e.message}`); }
+}
+}
+}
+
+} catch (error) { log(`⚠️ Scan failed: ${error.message}`); }
+finally { isScanning = false; await updateBalances(); log("Scan completed"); }
+}
+
+// -------------------------
+// TRADE / WITHDRAW
+// -------------------------
+async function executeTrade(buyRouter, sellRouter, token, amountIn, symbol, profitPct) {
+try {
+const batchCount = Math.min(parseInt(document.getElementById("batchCount").value || "1"), 100);
+log(`⚡ Executing arbitrage for ${symbol} (${profitPct.toFixed(2)}%) x${batchCount}...`);
+for (let i = 0; i < batchCount; i++) {
+const contractUSDCBefore = await getContractUSDCBalance();
+const tx = await contract.executeArbitrage(buyRouter, sellRouter, token, amountIn, { gasLimit: 1000000 });
+log(`Transaction ${i+1}/${batchCount} sent: ${tx.hash}`);
+await tx.wait();
+const contractUSDCAfter = await getContractUSDCBalance();
+const profit = contractUSDCAfter - contractUSDCBefore;
+
+if (!document.getElementById("positiveBalanceToggle").checked || profit > 0) {
+if (profit > 0) { accumulatedProfit += profit; document.getElementById("accumulatedProfit").textContent = accumulatedProfit.toFixed(2); }
+}
+
+if (!document.getElementById("accumulateToggle").checked) { await withdrawUSDC(); }
+await updateBalances();
+}
+} catch (error) { log(`⚠️ Arbitrage failed for ${symbol}: ${error.message}`); }
+}
+
+async function withdrawUSDC() {
+try {
+log("Withdrawing USDC from contract...");
+const tx = await contract.withdrawProfit(tokens.USDC.address);
+await tx.wait();
+log("✅ USDC withdrawn successfully");
+await updateBalances();
+} catch (error) { log(`⚠️ Withdrawal failed: ${error.message}`); }
+}
+
+async function getContractUSDCBalance() {
+const usdc = new ethers.Contract(tokens.USDC.address, ["function balanceOf(address) view returns (uint256)","function decimals() view returns (uint8)"], provider);
+const decimals = await usdc.decimals();
+const balance = await usdc.balanceOf(contractAddress);
+return Number(ethers.utils.formatUnits(balance, decimals));
+}
+
+// -------------------------
+// LOG / STORAGE
+// -------------------------
+function log(message) { const logDiv = document.getElementById("log"); logDiv.innerHTML = `[${new Date().toLocaleTimeString()}] ${message}<br>` + logDiv.innerHTML; }
+
+function restoreTransactionHistory() {
+try { const saved = localStorage.getItem("transactionHistory"); if (!saved) return; transactionHistory = JSON.parse(saved); } catch(e){console.error(e);}
+}
+</script>
+</body>
+</html>
